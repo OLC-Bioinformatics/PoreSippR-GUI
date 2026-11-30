@@ -91,6 +91,7 @@ class RunConfiguration:
     output_directory: Path
     barcode_kit: str
     barcode_values: tuple[int, ...]
+    organism: str = "E. coli"
 
 
 @dataclass(frozen=True)
@@ -485,6 +486,7 @@ def load_metadata(*, path: Path) -> dict[int, dict[str, str]]:
         ValueError: If columns are missing or barcodes are duplicated.
     """
     mapping: dict[int, dict[str, str]] = {}
+    sample_names: set[str] = set()
 
     with path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
@@ -501,11 +503,31 @@ def load_metadata(*, path: Path) -> dict[int, dict[str, str]]:
                 raise ValueError(
                     f"Metadata CSV contains duplicate barcode {barcode}"
                 )
+            seqid = row["SEQID"].strip()
+            output_name = safe_output_name(seqid)
+            if not seqid or output_name in sample_names:
+                raise ValueError("Metadata SEQID values must be nonempty and have unique output names")
+            sample_names.add(output_name)
 
             mapping[barcode] = {
                 "seqid": row["SEQID"].strip(),
                 "olnid": row["OLNID"].strip(),
             }
+            # Older metadata files can still contain just the three ID fields.
+            # Mix metadata also supplies the mapping settings for each barcode.
+            for column, key in (("Organism", "organism"), ("Reference", "reference")):
+                if row.get(column, "").strip():
+                    mapping[barcode][key] = row[column].strip()
+            if row.get("GenomeSize", "").strip():
+                size = int(row["GenomeSize"])
+                if size <= 0:
+                    raise ValueError(f"GenomeSize must be positive for barcode {barcode}")
+                mapping[barcode]["genome_size"] = str(size)
+            if "reference" in mapping[barcode]:
+                reference = Path(mapping[barcode]["reference"]).expanduser().resolve()
+                if not reference.is_file():
+                    raise ValueError(f"Reference is missing for barcode {barcode}: {reference}")
+                mapping[barcode]["reference"] = str(reference)
 
     return mapping
 
@@ -554,6 +576,7 @@ def load_runs(*, path: Path) -> list[RunConfiguration]:
                     barcode_values=parse_barcode_values(
                         value=row["barcode_values"]
                     ),
+                    organism=row.get("organism", "").strip() or "E. coli",
                 )
             )
 
@@ -1083,7 +1106,7 @@ def process_mapping(
             runtime=runtime,
             minimap2=args.minimap2,
             samtools=args.samtools,
-            reference=run.reference,
+            reference=Path(metadata_entry.get("reference", str(run.reference))),
             fastq_files=fastq_files,
             output_bam=bam_path,
             threads=args.mapping_threads,
@@ -1097,7 +1120,7 @@ def process_mapping(
             samtools=args.samtools,
             bam_path=bam_path,
             output_path=csv_path,
-            genome_size=args.genome_size,
+            genome_size=int(metadata_entry.get("genome_size", args.genome_size)),
             total_bases=total_bases,
         )
         outputs.append(str(csv_path))
@@ -1740,6 +1763,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     metadata = load_metadata(path=args.metadata_csv_path)
     runs = load_runs(path=args.csv_file_path)
+    # Reject incomplete mixed assignments before starting Dorado.
+    for run in runs:
+        if run.organism == "Mix":
+            for barcode in run.barcode_values:
+                entry = metadata.get(barcode, {})
+                if not all(entry.get(key) for key in ("organism", "reference", "genome_size")):
+                    raise ValueError(f"Mix requires an organism, reference and genome size for barcode {barcode}")
     validate_runtime(args=args, runs=runs)
 
     states: dict[str, dict[str, Any]] = {}

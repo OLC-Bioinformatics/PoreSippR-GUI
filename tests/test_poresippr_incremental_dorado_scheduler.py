@@ -20,6 +20,7 @@ import pytest
 
 SCHEDULER_PATH = (
     Path(__file__).resolve().parents[1]
+    / "src" / "poresippr" / "pipeline"
     / "poresippr_incremental_dorado_scheduler.py"
 )
 MODULE_NAME = "poresippr_incremental_dorado_scheduler"
@@ -779,10 +780,10 @@ def test_write_coverage_csv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     )
 
     assert output.read_text(encoding="utf-8").splitlines() == [
-        "gene_name,number_of_reads_mapped",
-        "gene-a,5",
-        "gene-b,2",
-        "genome_coverage,2.500000X",
+        "gene_name,number_of_reads_mapped,target_breadth_percent,target_mean_depth",
+        "gene-a,5,80.0,5.0",
+        "gene-b,2,50.0,2.0",
+        "genome_coverage,2.500000X,,",
     ]
 
 
