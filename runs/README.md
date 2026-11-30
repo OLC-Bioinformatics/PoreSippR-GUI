@@ -8,7 +8,7 @@ Each analysis has its own folder:
 ```text
 runs/<MinKNOW-run-name>/analysis_<YYYYMMDD_HHMMSS>/
     input.csv          # Reference, input paths, kit, and selected barcodes
-    metadata.csv       # Barcode-to-SEQID/OLNID assignments
+    metadata.csv       # Barcode, SEQID, OLNID, organism, reference, genome size
     state.json         # Processed POD5 files and completed batches
     status.json        # Scheduler status and last batch
     fastq/             # Retained reads, grouped by barcode and batch
@@ -30,9 +30,20 @@ restarting the GUI does not automatically resume an existing analysis.
 The console log is `run_poresippr.log` in the repository root and is overwritten
 on each launch. Generated analysis folders are ignored by Git; this README is tracked.
 
-The PDF filename is reused across iterations. The current report loop can revisit
-older iterations while waiting, so check PDF values against the latest iteration
-CSV and HTML before using it as a final report.
+The PDF is updated when new results arrive; an older iteration cannot replace
+a newer report.
+
+For a run containing different organisms on different barcodes, select **Mix**
+in configuration. Choose the database for each organism, then assign an organism
+to every barcode in **Sequence Information**, alongside its SEQID and OLNID.
+Genome sizes are assigned automatically. These are user assignments, not automatic
+species identification. Each barcode uses its assigned organism's database.
+
+The GUI stacks one table per organism with available results. Mix writes separate
+PDFs such as `<run-name>_e_coli_report.pdf`,
+`<run-name>_listeria_monocytogenes_report.pdf` and
+`<run-name>_salmonella_enterica_report.pdf` in `reports/`. Only organisms receiving
+results produce reports; all their assigned sample rows appear together.
 
 Stop the GUI and its scheduler before cleanup. These commands permanently delete
 outputs; run them from the repository root:

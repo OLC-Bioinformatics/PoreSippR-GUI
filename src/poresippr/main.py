@@ -1577,7 +1577,9 @@ class MainWindow(QMainWindow):
         elif self.user_interface.progress_widget.currentIndex() == 0:
             self.user_interface.left_button.setEnabled(False)
             # Enable the right button only if there are at least two images
-            self.user_interface.right_button.setEnabled(len(images) >= 2)
+            self.user_interface.right_button.setEnabled(
+                self.user_interface.progress_widget.count() >= 2
+            )
 
         elif self.user_interface.progress_widget.currentIndex() == \
                 self.user_interface.progress_widget.count() - 1:
@@ -1648,6 +1650,9 @@ class MainWindow(QMainWindow):
         """
         This method is called when the worker thread finishes.
         """
+        # Include the last report written just before the worker finished.
+        self.refresh_reports()
+        self.complete = True
         self.user_interface.run_button.setChecked(False)
         self.timer.stop()
 
@@ -1678,6 +1683,15 @@ class MainWindow(QMainWindow):
 
         # Gets the total number of pages
         total_pages = self.user_interface.progress_widget.count()
+
+        # The live page is reused, so show its iteration rather than "1 / 1".
+        page = self.user_interface.progress_widget.currentWidget()
+        browser = page.findChild(QTextBrowser) if page else None
+        path = browser.property("report_path") if browser else None
+        match = re.search(r'iteration_(\d+)\.html$', path or '')
+        if match:
+            self.user_interface.pageLabel.setText(f"Iteration {match.group(1)}")
+            return
 
         # Updates the page_label to display the current page out of the total
         # number of pages
@@ -1718,16 +1732,11 @@ class MainWindow(QMainWindow):
         Adds HTML to the GUI.
         """
 
-        # Wait for the image file to be fully written
-        while True:
-            try:
-                size1 = os.path.getsize(html_path)
-                time.sleep(1)
-                size2 = os.path.getsize(html_path)
-                if size1 == size2:
-                    break
-            except FileNotFoundError:
-                time.sleep(1)
+        # methods.py publishes complete HTML with an atomic rename.
+        # Capture its version before reading so a later update is detected.
+        stat = os.stat(html_path)
+        with open(html_path, 'r', encoding='utf-8') as handle:
+            html_content = handle.read()
 
         # Create a new QWidget
         new_page = QWidget()
@@ -1737,10 +1746,6 @@ class MainWindow(QMainWindow):
 
         # Set the new QWidget as the current widget
         self.user_interface.progress_widget.setCurrentWidget(new_page)
-
-        # Update the page label and button states
-        self.update_page_label()
-        self.update_button_states()
 
         # Create a QTextBrowser to display the HTML
         text_browser = QTextBrowser(new_page)
@@ -1753,9 +1758,10 @@ class MainWindow(QMainWindow):
             "color: #e6e6e6; border: 0; }"
         )
         # Load the HTML file into the QTextBrowser
-        with open(html_path, 'r') as f:
-            html_content = f.read()
         text_browser.setHtml(html_content)
+        text_browser.setProperty("report_path", os.path.abspath(html_path))
+        text_browser.setProperty("report_signature", f"{stat.st_mtime_ns}:{stat.st_size}")
+        text_browser.setProperty("report_samples", re.findall(r'<tr data-sample="([^"]*)"', html_content))
 
         # Set the size policy of the QTextBrowser to allow it to expand freely
         text_browser.setSizePolicy(
@@ -1773,6 +1779,56 @@ class MainWindow(QMainWindow):
 
         # Add the QTextBrowser to the QVBoxLayout
         vertical_layout.addWidget(text_browser)
+        self.update_page_label()
+        self.update_button_states()
+
+    def refresh_reports(self):
+        """Update one live page with the latest iteration's organism tables."""
+        images = self.get_images(path=self.image_path) or []
+        if not images:
+            return
+        path = images[-1]
+        # Removed pages can remain QObject children after starting a new run.
+        # Only reuse the browser on the visible stacked page.
+        page = self.user_interface.progress_widget.currentWidget()
+        browser = page.findChild(QTextBrowser) if page else None
+        if browser is not None and not browser.property("report_path"):
+            browser = None
+        try:
+            if browser is None:
+                self.add_html_to_gui(path)
+                return
+            stat = os.stat(path)
+            signature = f"{stat.st_mtime_ns}:{stat.st_size}"
+            pending_signature = f"{os.path.abspath(path)}:{signature}"
+            # An incomplete snapshot only needs another read after it changes.
+            if browser.property("report_pending_signature") == pending_signature:
+                return
+            if (os.path.abspath(path) != browser.property("report_path")
+                    or signature != browser.property("report_signature")):
+                # Reuse the same browser and keep the reader's scroll position.
+                vertical = browser.verticalScrollBar().value()
+                horizontal = browser.horizontalScrollBar().value()
+                with open(path, 'r', encoding='utf-8') as handle:
+                    html_content = handle.read()
+                sample_ids = re.findall(r'<tr data-sample="([^"]*)"', html_content)
+                # New CSVs can arrive at different times. Keep the current
+                # view until the next report includes all samples already shown.
+                if not set(browser.property("report_samples") or []).issubset(sample_ids):
+                    browser.setProperty("report_pending_signature", pending_signature)
+                    return
+                browser.setHtml(html_content)
+                browser.setProperty("report_path", os.path.abspath(path))
+                browser.setProperty("report_signature", signature)
+                browser.setProperty("report_samples", sample_ids)
+                browser.setProperty("report_pending_signature", None)
+                browser.verticalScrollBar().setValue(vertical)
+                browser.horizontalScrollBar().setValue(horizontal)
+                self.update_page_label()
+                self.update_button_states()
+        except OSError:
+            # Retry a file that disappears during a refresh on the next pass.
+            return
 
     def run_clicker(self):
         """
@@ -1880,28 +1936,14 @@ class MainWindow(QMainWindow):
             # Reset the page label
             self.user_interface.pageLabel.setText("0 / 0")
 
-            # Initialise the number of images added to the GUI
-            number_of_images = 0
-
             # While loop to constantly look for new images to add into the GUI.
             # Always adds the last image to the GUI
             while not self.complete:
                 # Process events to keep the GUI responsive
                 QCoreApplication.processEvents()
 
-                # Gets all the images in the current directory
-                images = self.get_images(path=self.image_path)
-
-                # Updates the state of the left and right buttons based on the
-                # current page index
-                # self.update_button_states()
-
-                # If there are new images, add them to the GUI
-                if len(images) > number_of_images:
-                    for image_path in images[number_of_images:]:
-                        self.add_html_to_gui(image_path)
-                # Updates the number of images added
-                number_of_images = len(images)
+                # Mix tables may grow as another organism's barcodes arrive.
+                self.refresh_reports()
 
                 # If the cancel button is checked, stop the run
                 if self.user_interface.cancel_button.isChecked():
@@ -2003,15 +2045,8 @@ class MainWindow(QMainWindow):
             # Update the number of pages
             self.update_button_states()
 
-            # Get the list of images after the dialog box is closed
-            images = self.get_images(path=self.image_path)
-
-            # If there are new images, add them to the GUI
-            if len(images) > self.user_interface.progress_widget.count():
-                for image_path in images[
-                                  self.user_interface.progress_widget
-                                  .count():]:
-                    self.add_html_to_gui(image_path)
+            # Refresh the same live page with any final results.
+            self.refresh_reports()
 
         # Check if the "Cancel" button was clicked
         elif response == QMessageBox.Cancel:

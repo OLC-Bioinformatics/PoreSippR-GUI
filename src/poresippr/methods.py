@@ -11,6 +11,7 @@ from collections import defaultdict
 import csv
 from datetime import datetime
 from glob import glob
+from html import escape # for escaping HTML special characters
 import multiprocessing
 import os
 import re
@@ -330,100 +331,203 @@ def parse_csv_file(csv_file):
     return df
 
 
-def create_data_dict(df, csv_file, metadata_dict):
+def build_target_evidence(df, organism, reference_ids):
+    """Keep one reference's measurements together for each target."""
+    rules = {
+        'E. coli': [
+            # Group reference alleles by antigen label so typing can be
+            # summarised without treating every allele as a separate type.
+            ('O-type', r'^O/', r'^O/(.+?)-\d+-'),
+            ('H-type', r'^H/', r'^H/(.+?)-\d+-'),
+        ] + [
+            (name, name, None)
+            for name in (
+                'stx1', 'stx2', 'eae', 'ehxA', 'aggR', 'aaiC', 'uidA'
+            )
+        ],
+        'Listeria monocytogenes': [
+            ('hly', r'^lmo0202_', None),
+            ('inlJ', r'^inlJ_', None),
+        ],
+        'Salmonella enterica': [
+            ('O targets', r'^O[-:]', r'^(O[-:].*?)__'),
+            ('fliC', r'^fliC_', r'^(fliC_[^_]+)'),
+            ('fljB', r'^fljB_', r'^(fljB_[^_]+)'),
+        ],
+    }
+
+    if organism not in rules:
+        raise ValueError(
+            f'No report rules are configured for {organism}.'
+        )
+
+    columns = [
+        'gene_name', 'number_of_reads_mapped',
+        'target_breadth_percent', 'target_mean_depth',
+    ]
+    data = df.reindex(columns=columns).copy()
+
+    # Older CSVs may have read counts but no breadth or depth.
+    # Missing measurements stay unknown instead of becoming zero.
+    for column in columns[1:]:
+        data[column] = pd.to_numeric(data[column], errors='coerce')
+
+    cutoff = 2 if organism == 'E. coli' else 1
+    evidence = []
+
+    for label, pattern, candidate_pattern in rules[organism]:
+        available = any(
+            re.search(pattern, name, re.IGNORECASE)
+            for name in reference_ids
+        )
+
+        hits = data.loc[
+            data['gene_name'].str.contains(
+                pattern, case=False, na=False
+            )
+            & (data['number_of_reads_mapped'] > 0)
+        ].copy()
+
+        if hits.empty:
+            # A missing database target differs from zero mapped reads.
+            evidence.append({
+                'Group': label,
+                'Target': (
+                    label if available
+                    else f'{label} (not in database)'
+                ),
+                'Target covered': float('nan'),
+                'Mean depth': float('nan'),
+                'Mapped reads': 0 if available else float('nan'),
+                'Reference': '',
+            })
+            continue
+
+        hits['Target'] = label
+
+        if candidate_pattern:
+            # Keep Salmonella candidate names, but remove strain details.
+            hits['Target'] = (
+                hits['gene_name'].str.extract(candidate_pattern)[0]
+                .fillna(hits['gene_name'])
+                .str.replace('_', ' ', regex=False)
+            )
+
+        # Prefer references meeting the existing read cutoff.
+        # Then choose by breadth, depth and read count, in that order.
+        hits['cutoff_met'] = (
+            hits['number_of_reads_mapped'] >= cutoff
+        )
+        hits = hits.sort_values(
+            [
+                'cutoff_met', 'target_breadth_percent',
+                'target_mean_depth', 'number_of_reads_mapped',
+                'gene_name',
+            ],
+            ascending=[False, False, False, False, True],
+            na_position='last',
+        ).drop_duplicates('Target')
+
+        # All measurements below come from the same reference row.
+        for _, row in hits.iterrows():
+            evidence.append({
+                'Group': label,
+                'Target': row['Target'],
+                'Target covered': row['target_breadth_percent'],
+                'Mean depth': row['target_mean_depth'],
+                'Mapped reads': int(row['number_of_reads_mapped']),
+                'Reference': row['gene_name'],
+            })
+
+    return evidence
+
+def create_data_dict(df, csv_file, metadata_dict, organism="E. coli",
+                     reference_ids=None):
     """
-    Create a dictionary of data from a DataFrame.
+    Create the sample information used by the shared report.
 
     Parameters:
     df (pd.DataFrame): The DataFrame to parse.
     csv_file (str): The path to the CSV file.
     metadata_dict (dict): A dictionary containing links for seqid:olnid:barcode
+    reference_ids (set): Names in the selected FASTA, used to count all
+    expected GDCS references, including those without any mapped reads.
 
     Returns:
-    dict: A dictionary where the keys are the column headers and the values
-    are the values in the first row.
+    dict: Sample identifiers, estimated coverage, and available QC fields.
+    Gene and typing results are added separately as Target evidence.
     """
     # Remove 'X' from 'number_of_reads_mapped' values and convert to numeric
     df['number_of_reads_mapped'] = pd.to_numeric(
-        df['number_of_reads_mapped'].str.replace('X', ''),
+        # changed by Amin to convert to string first to avoid errors when replacing 'X' in numeric columns
+        df['number_of_reads_mapped'].astype(str).str.replace('X', ''),
         errors='coerce'
     )
 
-    # Serotype
-    o_type = df[df['gene_name'].str.contains('O/')]
+    # other organisms use their own targets instead of the E. coli rules.
+    if organism != "E. coli":
+        if organism not in ("Listeria monocytogenes", "Salmonella enterica"):
+            raise ValueError(
+                f"No report rules are configured for {organism}."
+            )
 
-    # Extract the O-type from the 'gene_name' column
-    df['O_type'] = df['gene_name'].str.extract(r'O/.*?(\d+)')
+        # Extract the barcode name from the CSV file name
+        sample = re.sub(r'_iteration\d+\.csv$', '', os.path.basename(csv_file))
 
-    # Group the DataFrame by 'O_type' and sum 'number_of_reads_mapped'
-    grouped_o_type = df.groupby('O_type')[
-        'number_of_reads_mapped'].sum().reset_index()
+        coverage = df.loc[
+            df['gene_name'] == 'genome_coverage',
+            'number_of_reads_mapped'
+        ]
 
-    # Filter the groups based on the sum of 'number_of_reads_mapped'
-    o_type_with_reads = grouped_o_type[
-        grouped_o_type['number_of_reads_mapped'] > 1]
+        result = {
+            'SEQID': sample,
+            'OLN ID': metadata_dict[sample]['OLNID'],
+            'Organism': organism,
+            'Coverage': (
+                round(float(coverage.iloc[0]), 2)
+                if not coverage.empty else float('nan')
+            ),
+        }
 
-    #
-    h_type = df[df['gene_name'].str.contains('H/')]
+        # Gene and typing results now come from Target evidence.
+        # Keep the serogroup field because the Listeria table still reads it.
+        if organism == "Listeria monocytogenes":
+            result['Molecular serogroup'] = 'Not assessed'
 
-    # Extract the H-type from the 'gene_name' column
-    df['H_type'] = df['gene_name'].str.extract(r'H/.*?(\d+)')
+        return result
 
-    # Group the DataFrame by 'H_type' and sum 'number_of_reads_mapped'
-    grouped_h_type = df.groupby('H_type')[
-        'number_of_reads_mapped'].sum().reset_index()
-
-    # Filter the groups based on the sum of 'number_of_reads_mapped'
-    h_type_with_reads = grouped_h_type[
-        grouped_h_type['number_of_reads_mapped'] > 1]
-
-    # stx genes
-    stx1_genes = df[df['gene_name'].str.contains('Stx1', case=False)]
-    stx2_genes = df[df['gene_name'].str.contains('Stx2', case=False)]
-
-    # Group the DataFrame by 'gene_name' and sum 'number_of_reads_mapped'
-    grouped_stx1 = stx1_genes.groupby('gene_name')[
-        'number_of_reads_mapped'].sum().reset_index()
-    grouped_stx2 = stx2_genes.groupby('gene_name')[
-        'number_of_reads_mapped'].sum().reset_index()
-
-    # Filter the groups based on the sum of 'number_of_reads_mapped'
-    stx1_with_reads = grouped_stx1[grouped_stx1['number_of_reads_mapped'] > 1]
-    stx2_with_reads = grouped_stx2[grouped_stx2['number_of_reads_mapped'] > 1]
-
-    # Virulence genes
-    eae = df[df['gene_name'].str.contains('eae')]
-    ehxa = df[df['gene_name'].str.contains('ehxA')]
-    aggr = df[df['gene_name'].str.contains('aggR')]
-    aaic = df[df['gene_name'].str.contains('aaiC')]
-    uida = df[df['gene_name'].str.contains('uidA')]
-
-    # Filter eae genes to only include those with at least two reads
-    eae_with_reads = eae[eae['number_of_reads_mapped'] > 1]
-
-    # Filter ehxA genes to only include those with at least two reads
-    ehxa_with_reads = ehxa[ehxa['number_of_reads_mapped'] > 1]
-
-    # Filter aggR genes to only include those with at least two reads
-    aggr_with_reads = aggr[aggr['number_of_reads_mapped'] > 1]
-
-    # Filter aaiC genes to only include those with at least two reads
-    aaic_with_reads = aaic[aaic['number_of_reads_mapped'] > 1]
-
-    # Filter uidA genes to only include those with at least two reads
-    uida_with_reads = uida[uida['number_of_reads_mapped'] > 1]
-
-    # GDCS genes
+    # Include uidA in GDCS, as required by the lab's E. coli QC panel.
+    # It also keeps its own target result in the report.
+    gdcs_exclusions = (
+        'O/|H/|Stx|eae|ehxA|aggR|aaiC|#|genome_coverage'
+    )
     gdcs_genes = df[~df['gene_name'].str.contains(
-        'O/|H/|Stx|eae|ehxA|aggR|aaiC|#|genome_coverage', case=False
+        gdcs_exclusions, case=False, na=False
     )]
 
     # Filter GDCS genes to only include those with at least two reads
     gdcs_genes_with_reads = \
         gdcs_genes[gdcs_genes['number_of_reads_mapped'] > 1]
 
+    # Count expected QC entries from the complete selected database, not
+    # from this CSV: samtools rows with zero mapped reads are not saved.
+    # The current E. coli database has 325 QC entries, including uidA.
+    # Retain the existing two-read rule; this fraction is not a new
+    # validated QC pass/fail decision or a test of full marker breadth.
+    gdcs_result = '-'
+    if reference_ids is not None:
+        expected_gdcs = {
+            name for name in reference_ids
+            if not re.search(gdcs_exclusions, name, re.IGNORECASE)
+        }
+        if expected_gdcs:
+            observed_gdcs = set(gdcs_genes_with_reads['gene_name'])
+            gdcs_result = (
+                f"{len(observed_gdcs & expected_gdcs)}/{len(expected_gdcs)}"
+            )
+
     # Extract the barcode name from the CSV file name
-    barcode_name = os.path.basename(csv_file).split('_')[0]
+    barcode_name = re.sub(r'_iteration\d+\.csv$', '', os.path.basename(csv_file))
 
     # Find the genome coverage
     coverage = df[df['gene_name'].str.contains('genome_coverage')]
@@ -439,125 +543,150 @@ def create_data_dict(df, csv_file, metadata_dict):
     data_dict = {
         'SEQID': barcode_name,
         'OLN ID': metadata_dict[barcode_name]['OLNID'],
-        'O-Type':
-            f"{o_type['gene_name'].values[0].split('/')[1].split('-')[0]} "
-            f"({int(o_type_with_reads['number_of_reads_mapped'].sum())})"
-            if not o_type.empty and o_type_with_reads[
-                'number_of_reads_mapped'].sum() > 0 else '-',
-        'H-Type':
-            f"{h_type['gene_name'].values[0].split('/')[1].split('-')[0]} "
-            f"({int(h_type_with_reads['number_of_reads_mapped'].sum())})"
-            if not h_type.empty and h_type_with_reads[
-                'number_of_reads_mapped'].sum() > 0 else '-',
-        'stx1': int(
-            stx1_with_reads['number_of_reads_mapped'].sum()
-            ) if not stx1_genes.empty and stx1_with_reads[
-            'number_of_reads_mapped'].sum() > 0 else '-',
-        'stx2': int(
-            stx2_with_reads['number_of_reads_mapped'].sum()
-            ) if not stx2_genes.empty and stx2_with_reads[
-            'number_of_reads_mapped'].sum() > 0 else '-',
-        'eae': int(
-            eae_with_reads['number_of_reads_mapped'].sum()
-            ) if not eae.empty and eae_with_reads[
-            'number_of_reads_mapped'].sum() > 0 else '-',
-        'hylA': int(
-            ehxa_with_reads['number_of_reads_mapped'].sum()
-            ) if not ehxa.empty and ehxa_with_reads[
-            'number_of_reads_mapped'].sum() > 0 else '-',
-        'aggR': int(
-            aggr_with_reads['number_of_reads_mapped'].sum()
-            ) if not aggr.empty and aggr_with_reads[
-            'number_of_reads_mapped'].sum() > 0 else '-',
-        'aaiC': int(
-            aaic_with_reads['number_of_reads_mapped'].sum()
-            ) if not aaic.empty and aaic_with_reads[
-            'number_of_reads_mapped'].sum() > 0 else '-',
-        'uidA': int(
-            uida_with_reads['number_of_reads_mapped'].sum()
-            ) if not uida.empty and uida_with_reads[
-            'number_of_reads_mapped'].sum() > 0 else '-',
-        'GDCS': f"{len(gdcs_genes_with_reads)}/325",
+        'GDCS': gdcs_result,
         'Coverage': coverage_value  # Use the modified coverage value
     }
 
     return data_dict
 
 
-def visualize_data(all_data_df, output_path):
+def visualize_data(all_data_df, output_path, organism="E. coli"):
+    """Write the original one-row-per-sample table, grouped by organism.
+
+    Mix uses the same renderer for the stacked GUI tables and each PDF.
+    Counts come from Target evidence; the old duplicate summaries are not
+    needed. Each allele's measurements stay together when choosing a hit.
     """
-    Visualize the data in a DataFrame as a table and save it to a file.
-
-    Parameters:
-    all_data_df (pd.DataFrame): The DataFrame to visualize.
-    output_path (str): The path to the output file.
-    """
-    def color_cells(val):
-        """
-        Apply color formatting to the cells in the DataFrame.
-        :param val: The cell value.
-        :return: The CSS style string.
-        """
-        if pd.isnull(val) or val == '-':
-            background_color = 'white'
-            font_color = 'black'
-        elif isinstance(val, str) and '/' in val and \
-                int(val.split('/')[0]) < 320:
-            # Grey color for "misses"
-            background_color = '#D3D3D3'
-            font_color = 'black'
-        elif isinstance(val, str) and val.replace(
-                '.', '', 1).isdigit() and float(val) < 7.5:
-            background_color = '#D3D3D3'
-            font_color = 'black'
-        else:
-            background_color = 'blue'
-            font_color = 'white'
-        return f'background-color: {background_color}; color: {font_color}'
-
-    # Round the 'Coverage' column to two decimal places and convert to string
-    all_data_df['Coverage'] = all_data_df['Coverage'].round(2).astype(str)
-
-    # Apply the color formatting to the DataFrame
-    styled_df = all_data_df.style.map(color_cells)
-
-    # Apply a different style to the 'Barcode' column
-    styled_df = styled_df.apply(
-        lambda x: [
-            'background-color: white; color: black'
-            if x.name == 'Strain Name' else '' for _ in x
-        ], axis=0
-    )
-
-    # Define CSS
-    css = """
-    <style>
-        table {
-            border-collapse: collapse;
-            width: 100%;
-            font-family: Arial, sans-serif;
-            font-size: 30px;  /* Add this line to set the font size */
+    if organism not in (*ORGANISM_DEFAULTS, 'Mix'):
+        raise ValueError(f'No report rules are configured for {organism}.')
+    columns = {
+        'E. coli': ['SEQID', 'OLN ID', 'O-Type', 'H-Type', 'stx1', 'stx2',
+                    'eae', 'ehxA', 'aggR', 'aaiC', 'uidA', 'GDCS', 'Coverage'],
+        'Listeria monocytogenes': ['SEQID', 'OLN ID', 'Serogroup', 'hly',
+                                  'inlJ', 'GDCS', 'Coverage'],
+        'Salmonella enterica': ['SEQID', 'OLN ID', 'O-Type', 'H1', 'H2',
+                                'GDCS', 'Coverage'],
+    }
+    typing = {
+        'E. coli': {'O-Type': ('O-type', None), 'H-Type': ('H-type', None)},
+        'Salmonella enterica': {
+            'O-Type': ('O targets', r'^(O[-:][0-9,]+)'),
+            'H1': ('fliC', r'^fliC_([^_]+)'),
+            'H2': ('fljB', r'^fljB_([^_]+)'),
+        },
+        'Listeria monocytogenes': {},
+    }
+    # Restore the original grey headers, blue results and white missing cells.
+    # Smaller print text lets the original wide E. coli table fit one page.
+    css = """<style>
+        .ps-report {font-family: Arial, sans-serif;}
+        .ps-table {border-collapse: collapse; width: 99%; font-size: 12pt;}
+        .ps-table th {background-color: #D3D3D3; color: black;
+                      text-align: center; padding: 6px;}
+        .ps-table td {border: 1px solid #ddd; padding: 6px; text-align: center;}
+        .ps-table tr {break-inside: avoid;}
+        .ps-table nobr {white-space: nowrap;}
+        @media print {
+            @page {size: A4 landscape; margin: 12mm;}
+            .ps-table {font-size: 9pt;}
+            .ps-table th, .ps-table td {padding: 3px;}
         }
-        th {
-            background-color: #D3D3D3;
-            color: white;
-            text-align: left;
-            padding: 8px;
-        }
-        td {
-            border: 1px solid #ddd;
-            padding: 8px;
-            text-align: center;  /* Center the text in the cells */
-        }
-        tr:nth-child(even) {
-            background-color: #f2f2f2;
-        }
-    </style>
-    """
-    # Save the styled DataFrame to an HTML file
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(css)
-        f.write(styled_df.to_html())
+    </style>"""
+    groups = list(ORGANISM_DEFAULTS) if organism == 'Mix' else [organism]
+    if organism == 'Mix':
+        if 'Organism' not in all_data_df.columns:
+            raise ValueError('Mix reports require an Organism for every sample.')
+        invalid = set(all_data_df['Organism']) - set(ORGANISM_DEFAULTS)
+        if invalid:
+            raise ValueError(f'Unknown organism assignments: {invalid}')
+
+    tables = {}
+    for group in groups:
+        samples = (
+            all_data_df.loc[all_data_df['Organism'] == group]
+            if organism == 'Mix' else all_data_df
+        )
+        if samples.empty:
+            continue
+        cutoff = 2 if group == 'E. coli' else 1
+        # Qt needs the HTML width attribute to stretch a table to its browser.
+        # A small gutter prevents a rounding error from adding a scrollbar.
+        # Put the organism in a full-width band above the column headings.
+        rows = [
+            '<table class="ps-table" align="center" width="99%"><thead><tr>',
+            f'<th class="ps-organism" colspan="{len(columns[group])}" '
+            'style="background-color: #343b48; color: white; '
+            'font-size: 17pt; font-weight: bold; padding: 8px;">'
+            f'{escape(group)}</th></tr><tr>',
+        ]
+        rows.extend(f'<th>{escape(column)}</th>' for column in columns[group])
+        rows.append('</tr></thead><tbody>')
+        for _, sample in samples.iterrows():
+            evidence = sample.get('Target evidence', [])
+            values = {
+                'SEQID': str(sample['SEQID']), 'OLN ID': str(sample['OLN ID']),
+                'GDCS': sample.get('GDCS', '-'),
+                'Coverage': sample.get('Coverage', float('nan')),
+                'Serogroup': sample.get('Molecular serogroup', '-'),
+            }
+            for column in columns[group][2:]:
+                if column in values:
+                    continue
+                if column in typing[group]:
+                    target, pattern = typing[group][column]
+                    values[column] = '-'
+                    for hit in evidence:
+                        if (hit.get('Group') != target or pd.isna(hit['Mapped reads'])
+                                or hit['Mapped reads'] < cutoff):
+                            continue
+                        label = hit['Target']
+                        if pattern:
+                            match = re.search(pattern, hit['Reference'])
+                            if match:
+                                label = match.group(1)
+                        # Evidence is already ranked by the read cutoff,
+                        # breadth, depth and read count. Show its top hit only.
+                        values[column] = f"{label} ({int(hit['Mapped reads'])})"
+                        break
+                else:
+                    hit = next((hit for hit in evidence if hit.get('Group') == column), None)
+                    values[column] = (
+                        int(hit['Mapped reads'])
+                        if hit and pd.notna(hit['Mapped reads'])
+                        and hit['Mapped reads'] >= cutoff else '-'
+                    )
+            # The GUI uses these IDs to avoid replacing a complete view with
+            # an incomplete next iteration while other barcodes are arriving.
+            rows.append(f'<tr data-sample="{escape(str(sample["SEQID"]), quote=True)}">')
+            for column in columns[group]:
+                value = values[column]
+                missing = pd.isna(value) or value in ('-', 'Not assessed')
+                label = '-' if missing else (
+                    f'{float(value):.2f}' if column == 'Coverage' else str(value)
+                )
+                background, foreground = ('white', 'black') if missing else ('blue', 'white')
+                # These grey-cell thresholds belong to the original E. coli
+                # report. No equivalent QC thresholds are assumed for others.
+                if group == 'E. coli' and not missing:
+                    if (column == 'GDCS' and int(label.split('/')[0]) < 320
+                            or column == 'Coverage' and float(value) < 7.5):
+                        background, foreground = '#D3D3D3', 'black'
+                content = '<br>'.join(
+                    f'<nobr>{escape(part)}</nobr>' for part in label.split('; ')
+                )
+                rows.append(f'<td style="background-color: {background}; color: {foreground}">{content}</td>')
+            rows.append('</tr>')
+        rows.append('</tbody></table>')
+        tables[group] = '<div class="ps-report">' + ''.join(rows) + '</div>'
+
+    # Publish complete HTML in one operation so GUI refreshes cannot read
+    # a half-written table. Group HTML is returned for the separate PDFs.
+    temporary = str(output_path) + '.tmp'
+    with open(temporary, 'w', encoding='utf-8') as handle:
+        handle.write(css + '<br>'.join(tables.values()))
+    os.replace(temporary, output_path)
+    return {group: css + table for group, table in tables.items()}
+
 
 
 def remove_index_from_html(html_file_path):
@@ -884,6 +1013,10 @@ def main(
     if pid_store is not None:
         pid_store.append(worker_process.pid)
 
+    # Keep earlier samples if another CSV in the same iteration is not ready.
+    # A later retry must include those samples in the table as well.
+    pending_iteration_data = {}
+    latest_pdf_iterations = {}
     while True:
 
         # Sleep for 1 second to allow the worker process to run
@@ -896,7 +1029,8 @@ def main(
 
         # Check if the worker process is still running
         # added std outputs to expose errors when running the GUI
-        if worker_process.poll() is not None:
+        scheduler_finished = worker_process.poll() is not None
+        if scheduler_finished:
             stdout_thread.join()
             stderr_thread.join()
 
@@ -907,7 +1041,7 @@ def main(
                     f"{worker_process.returncode}:\n{error_message}"
                 )
 
-            break
+            # Read the final CSVs before leaving the reporting loop.
         # changed by Amin
         # Get all CSV files in the csv_path
         all_csv_files = glob(os.path.join(csv_path, 'results', '*.csv'))
@@ -923,10 +1057,6 @@ def main(
         # Sort the iterations
         sorted_iterations = sorted(csv_files_by_iteration.keys())
 
-        # Initialize the current iteration and the all_data list
-        current_iteration = None
-        all_data = []
-
         for iteration in sorted_iterations:
             # Check if the process should be stopped
             if complete.value:
@@ -936,18 +1066,11 @@ def main(
             # Check if all barcodes are present in the CSV files for
             # the iteration
             csv_files_for_iteration = csv_files_by_iteration[iteration]
-            barcodes_for_iteration = [
-                re.search(r'iteration(\d+)', csv_file).group(1)
-                for csv_file in csv_files_for_iteration
-            ]
+            # Report available barcodes while others are still receiving reads.
 
-            # Skip the iteration if not all barcodes are present
-            if len(barcodes_for_iteration) < len(barcode_values):
-                continue
-
-            # If the iteration has changed, clear all_data
-            if iteration != current_iteration:
-                all_data = []
+            # Reuse any samples read before an unfinished CSV was skipped.
+            iteration_data = pending_iteration_data.get(iteration, {})
+            changed_groups = set()
 
             # Create the output path
             output_path = os.path.join(
@@ -972,30 +1095,37 @@ def main(
                     continue
 
                 # Wait for the CSV file to be fully written
-                if wait_for_stable_file(csv_file):
-                    df = parse_csv_file(csv_file)
-                else:
+                if not wait_for_stable_file(csv_file):
                     print(f"File {csv_file} not stable for reading.")
+                    # Leave it unprocessed so the next pass can retry it.
+                    continue
 
                 # Process the CSV file
                 df = parse_csv_file(csv_file)
+                sample = re.sub(r'_iteration\d+\.csv$', '', os.path.basename(csv_file))
+                sample_info = link_dict[sample]
+                sample_organism = sample_info['Organism']
+                reference_ids = reference_ids_by_path[sample_info['Reference']]
                 data_dict = create_data_dict(
                     df=df,
                     csv_file=csv_file,
-                    metadata_dict=link_dict
+                    metadata_dict=link_dict,
+                    organism=sample_organism,
+                    reference_ids=reference_ids
                 )
-                all_data.append(data_dict)
+                # Keep numerical target measurements for the shared table.
+                data_dict['Target evidence'] = build_target_evidence(
+                    df=df,
+                    organism=sample_organism,
+                    reference_ids=reference_ids
+                )
+                data_dict['Organism'] = sample_organism
+                iteration_data[csv_file] = data_dict
+                pending_iteration_data[iteration] = iteration_data
+                # Keep the original CSV order even when a file was retried.
+                all_data = [iteration_data[path] for path in sorted(iteration_data)]
 
-                # Create the HTML table
-                visualize_data(
-                    all_data_df=pd.DataFrame(all_data),
-                    output_path=output_path
-                )
-
-                # Remove the index column from the HTML file
-                remove_index_from_html(
-                    html_file_path=output_path
-                )
+                changed_groups.add(sample_organism)
 
                 # changed from move to copy2 by Amin
                 # to avoid pointing to missing file in state.json records.
@@ -1006,37 +1136,40 @@ def main(
                     sleep(3)
                     shutil.copy2(csv_file, processed_folder)
 
-            # Create the PDF report
-            create_pdf_report(
-                html_file_path=output_path,
-                lab_name=lab_name,
-                num_strains=len(barcode_values),
-                report_folder=report_folder,
-                run_name=run_name,
-                version=__version__,
-                # added by Amin
-                organism=organism
-            )
+            if changed_groups:
+                # Publish all available groups together, once per pass.
+                group_html = visualize_data(
+                    all_data_df=pd.DataFrame(all_data), output_path=output_path,
+                    organism=organism,
+                )
+                for group in ORGANISM_DEFAULTS:
+                    if group not in changed_groups:
+                        continue
+                    if iteration < latest_pdf_iterations.get(group, -1):
+                        continue
+                    pdf_name = run_name
+                    pdf_html_path = output_path
+                    if organism == 'Mix':
+                        # Distinct names prevent one organism replacing another.
+                        suffix = re.sub(r'[^a-z0-9]+', '_', group.lower()).strip('_')
+                        pdf_name = f'{run_name}_{suffix}'
+                        pdf_html_path = os.path.join(report_folder, f'{pdf_name}_table.html')
+                        with open(pdf_html_path, 'w', encoding='utf-8') as handle:
+                            handle.write(group_html[group])
+                    create_pdf_report(
+                        html_file_path=pdf_html_path, lab_name=lab_name,
+                        num_strains=sum(sample['Organism'] == group for sample in all_data),
+                        report_folder=report_folder, run_name=pdf_name,
+                        version=__version__, organism=group,
+                    )
+                    latest_pdf_iterations[group] = iteration
 
-            # Update the current iteration
-            current_iteration = iteration
+            # Only unfinished iterations need their samples kept for a retry.
+            if len(iteration_data) == len(barcode_values):
+                pending_iteration_data.pop(iteration, None)
 
-            # Check if the worker process has completed
-            if worker_process.poll() is not None:
-                # Ensure all output is captured and printed by joining
-                # the threads
-                stdout_thread.join()
-                stderr_thread.join()
-
-                # Check if the subprocess exited with an error
-                if worker_process.returncode != 0:
-                    error_message = '\n'.join(
-                        stderr_capture
-                    ) if stderr_capture else 'An unknown error occurred'
-                    # Raise an exception with the error message
-                    raise RuntimeError(
-                        f"Subprocess failed with error: {error_message}")
-                break
+        if scheduler_finished:
+            break
 
 
 if __name__ == "__main__":
