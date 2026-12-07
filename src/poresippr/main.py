@@ -64,6 +64,7 @@ from PySide6.QtWidgets import (
 
 # Local imports
 from methods import (
+    ORGANISM_DEFAULTS,
     determine_script_path,
     is_valid_fasta,
     main,
@@ -86,7 +87,8 @@ def cleanup_scheduler_processes(pid_store):
     # Fallback: kill all by name
     try:
         subprocess.run(
-            ["pkill", "-f", "poresippr_basecall_scheduler.py"],
+            #["pkill", "-f", "poresippr_basecall_scheduler.py"],
+            ["pkill", "-f", "poresippr_incremental_dorado_scheduler.py"],
             check=False
         )
     except Exception:
@@ -322,6 +324,15 @@ class MainWindow(QMainWindow):
         # Create the user interface
         self.user_interface = Ui_MainWindow()
         self.user_interface.setupUi(self)
+        # for the report table to shrink and allow the user to scroll through the table
+        self.user_interface.frame_4.setMinimumHeight(0)
+        # added by Amin
+        # added to allow copying the error messages in the GUI
+        self.user_interface.run_label_error.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        
         self.user_interface_functions = UIFunctions(self)
 
         # Define class variables
@@ -381,7 +392,7 @@ class MainWindow(QMainWindow):
         script_path = determine_script_path()
 
         # Set the application icon for the system taskbar
-        image_path = os.path.join(script_path, 'cfia.jpg')
+        image_path = os.path.join(script_path,  'images',  'cfia.jpg')
         if os.path.exists(image_path):
             if QImageReader(image_path).canRead():
                 app_icon = QIcon(image_path)
@@ -498,8 +509,23 @@ class MainWindow(QMainWindow):
         # Initialise the lab name
         self.lab_name = None
 
+        
+        # Initialise the organism and its genome size
+        # added by Amin
+        # Remember these values when configuration is reopened.
+        self.organism = None
+        self.genome_size = None
+
+
         # Initialise the reference file name/path
         self.reference_file = None
+        # Keep one database per organism, including custom files chosen in Mix.
+        self.reference_files = {
+            name: os.path.abspath(os.path.join(
+                os.path.dirname(__file__), "..", "..", "references", filename
+            ))
+            for name, (_, filename) in ORGANISM_DEFAULTS.items()
+        }
 
         # Initialise the parent directory of the reference file
         self.working_dir = None
@@ -513,8 +539,8 @@ class MainWindow(QMainWindow):
         # Initialise the selected barcodes
         self.selected_barcodes = []
 
-        # Initialise the fast5 directory
-        self.fast5_dir = None
+        # Initialise the pod5 directory
+        self.pod5_dir = None
 
         # Initialise the CSV path
         self.csv_path = None
@@ -588,6 +614,12 @@ class MainWindow(QMainWindow):
         a validation button that, when clicked, checks the inputs and closes
         the dialog if everything is valid.
         """
+
+        # added by Amin
+        # require configuration and sequence validation again before starting.
+        self.user_interface.run_button.setEnabled(False)
+        self.user_interface.sequence_info_button.setEnabled(False)
+
         # Initialize the dialog
         dialog = QDialog(self)
         dialog.setWindowTitle("Enter PoreSippr Run Data")
@@ -615,9 +647,13 @@ class MainWindow(QMainWindow):
         lab_name_dropdown.setStyleSheet(
             "QComboBox { border: 1px solid #007bff; border-radius: 4px; "
             "padding: 5px; }"
-            "QComboBox::drop-down { border: 0px; }"
+            # added by Amin
+            # to make the down-arrow more visible 
+            "QComboBox::drop-down { border: 0px; width: 25px; "
+            "background-color: #333333; }"
             "QComboBox::down-arrow { image: "
-            "url(icons/20x20/cil-chevron-bottom.png); }"
+            #"url(icons/20x20/cil-chevron-bottom.png); }"
+            "url(:/20x20/icons/20x20/cil-chevron-bottom.png); }"
             "QComboBox::down-arrow { width: 14px; height: 14px; }"
             "QComboBox::down-arrow { subcontrol-origin: padding; "
             "subcontrol-position: center right; right: 5px; }"
@@ -631,9 +667,81 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(lab_name_dropdown)
 
+        # added by Amin
+        # Organism input section
+        layout.addWidget(QLabel("Organism"))
+        organism_dropdown = QComboBox(dialog)
+        # show the organism name and store its default genome size.
+        for name, (size, _) in ORGANISM_DEFAULTS.items():
+            organism_dropdown.addItem(name, size)
+        # Each barcode gets its own organism and genome size in Mix mode.
+        organism_dropdown.addItem("Mix", None)
+
+        # restore the previous choice when reopening configuration
+        organism_dropdown.setCurrentText(self.organism or "E. coli")
+
+        organism_dropdown.setStyleSheet(
+            "QComboBox { border: 1px solid #007bff; border-radius: 4px; "
+            "padding: 5px; }"
+            "QComboBox::drop-down { border: 0px; width: 25px; "
+            "background-color: #333333; }"
+            "QComboBox::down-arrow { image: "
+            "url(:/20x20/icons/20x20/cil-chevron-bottom.png); }"
+            "QComboBox::down-arrow { width: 14px; height: 14px; }"
+            "QComboBox::down-arrow { subcontrol-origin: padding; "
+            "subcontrol-position: center right; right: 5px; }"
+            "QComboBox QAbstractItemView::item { height: 25px; }"
+            "QComboBox QAbstractItemView::item:selected { background-color: "
+            "#007bff; color: white; }"
+            "QComboBox QAbstractItemView::item:hover { background-color: "
+            "#007bff; color: white; }"
+            "QComboBox QAbstractItemView { selection-background-color: "
+            "#007bff; selection-color: white; }"
+        )
+
+        layout.addWidget(organism_dropdown)        
+
         # Reference file selection section
         layout.addWidget(QLabel("Reference File"))
         reference_button = QPushButton("Select Reference File", dialog)
+        # added by Amin (linked other databases)
+        # Default database for each organism.
+        mixed_references = QWidget(dialog)
+        mixed_reference_layout = QVBoxLayout(mixed_references)
+        mixed_reference_layout.setContentsMargins(0, 0, 0, 0)
+        for name in ORGANISM_DEFAULTS:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(name))
+            button = QPushButton(os.path.basename(self.reference_files[name]))
+            button.clicked.connect(
+                lambda checked=False, name=name, button=button:
+                    self.select_reference_file(dialog, button, name)
+            )
+            row.addWidget(button)
+            mixed_reference_layout.addLayout(row)
+
+        def update_reference(organism):
+            mixed_references.setVisible(organism == "Mix")
+            reference_button.setEnabled(organism != "Mix")
+            if organism == "Mix":
+                reference_button.setText("Databases for the assigned organisms")
+                self.reference_organism = organism
+                return
+            # change the default database when the organism changes.
+            # Keep a manually selected file when reopening the same organism.
+            if (
+                not self.reference_file
+                or getattr(self, "reference_organism", None) != organism
+            ):
+                self.reference_file = self.reference_files[organism]
+
+            self.reference_organism = organism
+            reference_button.setText(os.path.basename(self.reference_file))
+        # signals and slots in PyQt/PySide (a note for Amin)
+        organism_dropdown.currentTextChanged.connect(update_reference) # Qt calls the function with the selected org. but no exec.
+        update_reference(organism_dropdown.currentText())
+
+
         reference_button.setStyleSheet(
             """
             QPushButton {
@@ -655,6 +763,7 @@ class MainWindow(QMainWindow):
             lambda: self.select_reference_file(dialog, reference_button)
         )
         layout.addWidget(reference_button)
+        layout.addWidget(mixed_references)
 
         # Run name input section
         layout.addWidget(QLabel("Run Name"))
@@ -665,15 +774,79 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(run_name_input)
 
+        # Optional folder override. Leave blank for the normal MinKNOW lookup.
+        layout.addWidget(QLabel("POD5 folder"))
+        pod5_folder_layout = QHBoxLayout()
+        pod5_folder_input = QLineEdit(dialog)
+        pod5_folder_input.setPlaceholderText(
+            "Leave blank to locate the MinKNOW run automatically"
+        )
+        # Restore an explicit choice when configuration is reopened.
+        pod5_folder_input.setText(getattr(self, "pod5_folder_override", ""))
+        pod5_browse_button = QPushButton("Browse", dialog)
+
+        def browse_pod5_folder():
+            folder = QFileDialog.getExistingDirectory(
+                dialog, "Select POD5 folder",
+                pod5_folder_input.text().strip() or os.path.expanduser("~"),
+            )
+            # Cancelling keeps the existing path.
+            if folder:
+                pod5_folder_input.setText(folder)
+
+        pod5_browse_button.clicked.connect(browse_pod5_folder)
+        pod5_folder_layout.addWidget(pod5_folder_input)
+        pod5_folder_layout.addWidget(pod5_browse_button)
+        layout.addLayout(pod5_folder_layout)
+
         # Barcode kit selection section
-        layout.addWidget(QLabel("Barcode Kit"))
-        barcode_kit_input = QLineEdit(dialog)
+        #layout.addWidget(QLabel("Barcode Kit"))
+        #barcode_kit_input = QLineEdit(dialog)
 
         # Set the placeholder text
-        barcode_kit_input.setPlaceholderText(
-            "Enter barcode kit e.g. SQK-RBK114-24")
+        #barcode_kit_input.setPlaceholderText(
+        #    "Enter barcode kit e.g. SQK-RBK114-24")
 
-        layout.addWidget(barcode_kit_input)
+        #layout.addWidget(barcode_kit_input)
+
+        # added by Amin
+        # Barcode kit selection section
+        layout.addWidget(QLabel("Barcode Kit"))
+        barcode_kit_input_dropdown = QComboBox(dialog)
+        # MinKNOW barcoding kits and expansions supported by Dorado 2.1.2.
+        barcode_kit_input_dropdown.addItems([
+            "EXP-PBC001",
+            "EXP-PBC096",
+            "SQK-16S114-24",
+            "SQK-DRB004-24",
+            "SQK-MAB114-24",
+            "SQK-MLK114-96-XL",
+            "SQK-NBD114-24",
+            "SQK-NBD114-96",
+            "SQK-PCB114-24",
+            "SQK-RBK114-24",
+            "SQK-RBK114-96",
+            "SQK-RPB114-24",
+        ])
+        barcode_kit_input_dropdown.setStyleSheet(
+            "QComboBox { border: 1px solid #007bff; border-radius: 4px; "
+            "padding: 5px; }"
+            "QComboBox::drop-down { border: 0px; width: 25px; "
+            "background-color: #333333; }"
+            "QComboBox::down-arrow { image: "
+            "url(:/20x20/icons/20x20/cil-chevron-bottom.png); }"
+            "QComboBox::down-arrow { width: 14px; height: 14px; }"
+            "QComboBox::down-arrow { subcontrol-origin: padding; "
+            "subcontrol-position: center right; right: 5px; }"
+            "QComboBox QAbstractItemView::item { height: 25px; }"
+            "QComboBox QAbstractItemView::item:selected { background-color: "
+            "#007bff; color: white; }"
+            "QComboBox QAbstractItemView::item:hover { background-color: "
+            "#007bff; color: white; }"
+            "QComboBox QAbstractItemView { selection-background-color: "
+            "#007bff; selection-color: white; }"
+        )
+        layout.addWidget(barcode_kit_input_dropdown)
 
         # Enhanced barcode selection section with custom styling and tooltips
         # Create the QLabel for "Barcodes" and set its tooltip
@@ -686,7 +859,7 @@ class MainWindow(QMainWindow):
         # Continue with the QListWidget setup
         barcode_list_widget = QListWidget(dialog)
         barcode_list_widget.setSelectionMode(QAbstractItemView.MultiSelection)
-
+        
         barcode_list_widget.setStyleSheet("""
             QListWidget {
                 border: 1px solid #007bff;
@@ -707,8 +880,26 @@ class MainWindow(QMainWindow):
         # Add items to the list widget
         for i in range(1, 25):
             barcode_list_widget.addItem(f"{i:02}")
-
+            # Highlight any barcode that was selected previously.
+            # The user can still select or deselect it.
+            barcode_list_widget.item(i - 1).setSelected(
+                f"{i:02}" in self.selected_barcodes
+            )
         layout.addWidget(barcode_list_widget)
+        
+        # Default values # added by Amin
+        # show the current lab and kit when reopening this window.
+        # use these defaults only when no values have been entered yet.
+        lab_name_dropdown.setCurrentText(self.lab_name or "OLC")
+        barcode_kit_input_dropdown.setCurrentText(
+            self.barcode_kit or "SQK-RBK114-24"
+        )
+
+        # keep the entered run name when reopening the window.
+        # on the first opening, suggest a name using today's date.
+        run_name_input.setText(
+            self.run_name or time.strftime("MIN-%Y%m%d")
+        )
 
         # Validate button section
         validate_button = QPushButton("Validate", dialog)
@@ -723,9 +914,11 @@ class MainWindow(QMainWindow):
             lambda: self.validate_and_close(
                 window_dialog=dialog,
                 run_name_input=run_name_input,
-                barcode_kit_input=barcode_kit_input,
+                barcode_kit_input=barcode_kit_input_dropdown,
                 barcode_list_widget=barcode_list_widget,
-                lab_name_dropdown=lab_name_dropdown
+                lab_name_dropdown=lab_name_dropdown,
+                organism_dropdown=organism_dropdown,
+                pod5_folder_input=pod5_folder_input,
             )
         )
         layout.addWidget(validate_button)
@@ -736,7 +929,7 @@ class MainWindow(QMainWindow):
         # Execute the dialog
         dialog.exec()
 
-    def select_reference_file(self, window_dialog, button):
+    def select_reference_file(self, window_dialog, button, organism=None):
         """
         Opens a file dialog to select a reference file and updates the button
         with the selected file's name and green styling.
@@ -745,15 +938,27 @@ class MainWindow(QMainWindow):
         :param button: The button to update with the selected file's name
         and style.
         """
-        self.reference_file, _ = QFileDialog.getOpenFileName(
+        # added by Amin
+        # defalt DB is selected
+        selected_file, _ = QFileDialog.getOpenFileName(
             window_dialog,
             caption="Select Reference File",
-            dir="",
+            dir=self.reference_files.get(organism, self.reference_file) or "",
             filter="All Files (*)"
         )
-        if self.reference_file:
+
+        # keep the existing reference if the user cancels.
+        if not selected_file:
+            return
+
+        selected_organism = organism or self.reference_organism
+        self.reference_files[selected_organism] = selected_file
+        if organism is None:
+            self.reference_file = selected_file
+
+        if selected_file:
             # Extract the file name from the path
-            file_name = os.path.basename(self.reference_file)
+            file_name = os.path.basename(selected_file)
 
             # Update the button text and style
             button.setText(file_name)
@@ -774,24 +979,31 @@ class MainWindow(QMainWindow):
                 }
                 """
             )
-
+    # changed by Amin
     def validate_and_close(
             self, window_dialog, run_name_input, barcode_kit_input,
-            barcode_list_widget, lab_name_dropdown
+            barcode_list_widget, lab_name_dropdown,
+            organism_dropdown, pod5_folder_input
     ):
         """
         Validates the user inputs and closes the dialog if successful.
 
         :param window_dialog: The dialog window to close.
         :param run_name_input: The QLineEdit for the run name.
-        :param barcode_kit_input: The QLineEdit for the barcode kit.
+        :param barcode_kit_input: The QComboBox for the barcode kit.
         :param barcode_list_widget: The QListWidget for the selected barcodes.
         :param lab_name_dropdown: The QComboBox for the lab name.
+        :param pod5_folder_input: Optional folder to watch instead of MinKNOW lookup.
         """
         # Capture inputs
         self.lab_name = lab_name_dropdown.currentText().rstrip()
         self.run_name = run_name_input.text().rstrip()
-        self.barcode_kit = barcode_kit_input.text().rstrip()
+        self.barcode_kit = barcode_kit_input.currentText().rstrip()
+        # added by Amin
+        # Save the organism and get the corresponsing size
+        self.organism = organism_dropdown.currentText()
+        self.genome_size = organism_dropdown.currentData()
+
         self.selected_barcodes = sorted(
             [
                 item.text() for item in barcode_list_widget.selectedItems()
@@ -806,7 +1018,10 @@ class MainWindow(QMainWindow):
             invalid_messages.append("Lab Name cannot be blank.")
 
         # Ensure a reference file is selected
-        if not self.reference_file:
+        if self.organism == "Mix":
+            # Only databases actually assigned to barcodes are validated later.
+            pass
+        elif not self.reference_file:
             invalid_messages.append("Reference file is required.")
         else:
             # Validate the reference file
@@ -836,31 +1051,39 @@ class MainWindow(QMainWindow):
         if not self.selected_barcodes:
             invalid_messages.append("At least one barcode must be selected.")
 
-        # Validate if fast5 directory exists
-        fast5_dir = os.path.join(
-            '/var/lib/minknow/data/', self.run_name, 'no_sample'
-        )
-
-        if not os.path.exists(fast5_dir):
-            invalid_messages.append(
-                f"Run directory {fast5_dir} does not exist. Please ensure "
-                f"that you supplied the correct run name, and that the run "
-                f"has started"
+        # Save the override separately so reopening an automatic configuration
+        # does not accidentally turn its old MinKNOW path into a fixed choice.
+        self.pod5_folder_override = pod5_folder_input.text().strip()
+        if self.pod5_folder_override:
+            self.pod5_dir = os.path.abspath(
+                os.path.expanduser(self.pod5_folder_override)
             )
-        else:
-            # Check if the run-specific output folder exists
-            fast5_dirs = glob(os.path.join(fast5_dir, '*/'))
-            if not fast5_dirs:
+            # Existing empty folders are allowed; new POD5 files may arrive later.
+            if not os.path.isdir(self.pod5_dir):
                 invalid_messages.append(
-                    "No fast5 files found in the directory. Please wait for "
-                    "files to be produced. This can take up to 45 minutes "
-                    "after starting a run"
+                    f"POD5 folder does not exist: {self.pod5_dir}"
                 )
-
-            # Add 'fast5' to self.fast5_dir
-            self.fast5_dir = os.path.join(
-                fast5_dirs[0], 'fast5'
+        else:
+            # With no override, keep the existing MinKNOW run lookup.
+            pod5_dir = os.path.join(
+                '/var/lib/minknow/data/', self.run_name, 'no_sample_id'
             )
+            if not os.path.isdir(pod5_dir):
+                invalid_messages.append(
+                    f"Run directory {pod5_dir} does not exist. Please ensure "
+                    f"that you supplied the correct run name, and that the run "
+                    f"has started"
+                )
+            else:
+                pod5_dirs = glob(os.path.join(pod5_dir, '*/'))
+                if not pod5_dirs:
+                    invalid_messages.append(
+                        "No pod5 files found in the directory. Please wait for "
+                        "files to be produced. This can take up to 45 minutes "
+                        "after starting a run"
+                    )
+                else:
+                    self.pod5_dir = os.path.join(pod5_dirs[0], 'pod5')
 
         # Display warning message if there are invalid inputs
         if invalid_messages:
@@ -875,6 +1098,29 @@ class MainWindow(QMainWindow):
             msg_box.setText("Validation Successful\nAll entries are valid.")
             msg_box.exec()
 
+            # added by Amin
+            # find the analysis folder from the input.csv path.
+            # before the first validation, this path is empty.
+            draft_dir = os.path.dirname(self.configuration_file or "")
+
+            # keep the same folder when correcting settings before starting.
+            # only reuse it if it exists and belongs to the same run name.
+            if (
+                self.worker is None
+                and os.path.isdir(draft_dir)
+                and os.path.basename(os.path.dirname(draft_dir)) == self.run_name
+            ):
+                self.working_dir = draft_dir
+            else:
+                # make a new folder for the first configuration,
+                # a different run name, or an analysis that has already started.
+                self.analysis_id = time.strftime("analysis_%Y%m%d_%H%M%S")
+                self.working_dir = os.path.abspath(os.path.join(
+                    os.path.dirname(__file__),
+                    "..", "..", "runs", self.run_name, self.analysis_id
+                ))
+                os.makedirs(self.working_dir, exist_ok=False)
+            
             # Write the run configuration information to a CSV file
             self.create_input_csv()
 
@@ -904,7 +1150,8 @@ class MainWindow(QMainWindow):
             self.user_interface.configuration_button.setText(
                 "PoreSippr Run Configured"
                 )
-            self.user_interface.configuration_button.setEnabled(False)
+            # changed by Amin, to allow modification before starting the run
+            self.user_interface.configuration_button.setEnabled(True)
 
             # Close the dialog
             window_dialog.accept()
@@ -914,8 +1161,10 @@ class MainWindow(QMainWindow):
         Creates an input CSV file with the user inputs.
         """
         # Define the header and rows
-        header = ['reference', 'fast5_dir', 'output_dir', 'config', 'barcode',
+        header = ['reference', 'pod5_dir', 'output_dir', 'config', 'barcode',
                   'barcode_values']
+        # Add columns for the organism and assumed genome size.
+        header.extend(["organism", "genome_size"])
         # Step 1: Sort the list of selected barcodes
         sorted_barcodes = sorted(self.selected_barcodes)
 
@@ -926,17 +1175,21 @@ class MainWindow(QMainWindow):
         barcode_values_literal = f'"{barcode_values_str}"'
 
         # Define the csv_path
-        self.csv_path = os.path.join(self.working_dir, self.run_name)
+        # changed bu Amin
+        self.csv_path = self.working_dir
+        #self.csv_path = os.path.join(self.working_dir, self.run_name)
 
         # Step 4: Create the row for the CSV file
         row = [
             self.reference_file,
-            self.fast5_dir,
+            self.pod5_dir,
             self.csv_path,
             'dna_r10.4.1_e8.2_260bps_fast.cfg',
             self.barcode_kit,
             barcode_values_literal
         ]
+        # Write the values in the same order as the added column names.
+        row.extend([self.organism, self.genome_size])
 
         # Set the name and path of the CSV file
         self.configuration_file = os.path.join(
@@ -980,10 +1233,13 @@ class MainWindow(QMainWindow):
 
         # Initialize the QTableWidget within the dialog
         table = CustomTableWidget(dialog)
-        table.setColumnCount(3)
+        table.setColumnCount(4 if self.organism == "Mix" else 3)
 
         # Define the headers for the table columns
-        table.setHorizontalHeaderLabels(["Barcode", "SEQID", "OLNID"])
+        headers = ["Barcode", "SEQID", "OLNID"]
+        if self.organism == "Mix":
+            headers.append("Organism")
+        table.setHorizontalHeaderLabels(headers)
         table.setRowCount(len(self.selected_barcodes))
 
         # Apply the custom delegate to the SEQID and OLNID columns
@@ -991,15 +1247,49 @@ class MainWindow(QMainWindow):
         table.setItemDelegateForColumn(1, delegate)
         table.setItemDelegateForColumn(2, delegate)
 
+        # added by Amin
+        # Load the last saved entries, matched by barcode.
+        previous_entries = {}
+        metadata_path = os.path.join(self.working_dir, "metadata.csv")
+
+        if os.path.isfile(metadata_path):
+            with open(metadata_path, newline="", encoding="utf-8-sig") as handle:
+                previous_entries = {
+                    int(row["Barcode"]): row
+                    for row in csv.DictReader(handle)
+                }
+
         # Populate the first column of the table with barcode values
         for i, barcode in enumerate(self.selected_barcodes):
-            table.setItem(i, 0, QTableWidgetItem(barcode))
+            barcode_item = QTableWidgetItem(barcode)
+            barcode_item.setFlags(barcode_item.flags() & ~Qt.ItemIsEditable)
+            table.setItem(i, 0, barcode_item)
 
             # SEQID column as empty
-            table.setItem(i, 1, QTableWidgetItem(""))
+            #table.setItem(i, 1, QTableWidgetItem(""))
 
             # OLNID column as empty
-            table.setItem(i, 2, QTableWidgetItem(""))
+            #table.setItem(i, 2, QTableWidgetItem(""))
+            # added by Amin
+            previous = previous_entries.get(int(barcode), {})
+
+            # Restore the previous SEQID; leave new barcodes blank.
+            table.setItem(
+                i, 1, QTableWidgetItem(previous.get("SEQID", ""))
+            )
+
+            # Restore the previous OLNID; leave new barcodes blank.
+            table.setItem(
+                i, 2, QTableWidgetItem(previous.get("OLNID", ""))
+            )
+            if self.organism == "Mix":
+                selector = QComboBox(table)
+                selector.addItem("Select organism")
+                selector.addItems(list(ORGANISM_DEFAULTS))
+                if previous.get("Organism") in ORGANISM_DEFAULTS:
+                    selector.setCurrentText(previous["Organism"])
+                table.setCellWidget(i, 3, selector)
+
 
         # Set initial widths for SEQID and OLNID columns
         table.setColumnWidth(1, 150)
@@ -1087,7 +1377,8 @@ class MainWindow(QMainWindow):
                 self.user_interface.sequence_info_button.setText(
                     "Sequence Information Entered"
                     )
-                self.user_interface.sequence_info_button.setEnabled(False)
+                # changed by Amin, to allow modification before starting the run
+                self.user_interface.sequence_info_button.setEnabled(True)
 
                 # Close the dialog
                 dialog.accept()
@@ -1138,6 +1429,8 @@ class MainWindow(QMainWindow):
             int(self.screen_size.width() * 0.3),
             int(self.screen_size.height() * 0.45)
         )
+        if self.organism == "Mix":
+            dialog.setMinimumWidth(max(dialog.minimumWidth(), 780))
 
         # Display the dialog and block input to the main window until closed
         dialog.exec()
@@ -1169,12 +1462,27 @@ class MainWindow(QMainWindow):
 
         # Reset sequence_info to avoid duplicates
         self.sequence_info = []
+        validated_references = set()
 
         for row in range(table.rowCount()):
             # Retrieve SEQID, barcode, and OLNID from the table
-            seqid = table.item(row, 1).text().rstrip()
-            barcode = table.item(row, 0).text().rstrip()
-            olnid = table.item(row, 2).text().rstrip()
+            seqid = table.item(row, 1).text().rstrip() if table.item(row, 1) else ""
+            barcode = table.item(row, 0).text().rstrip() if table.item(row, 0) else ""
+            olnid = table.item(row, 2).text().rstrip() if table.item(row, 2) else ""
+            selector = table.cellWidget(row, 3) if self.organism == "Mix" else None
+            organism = selector.currentText() if selector else self.organism
+            if organism not in ORGANISM_DEFAULTS:
+                invalid_messages.append(f"Choose an organism for barcode '{barcode}'.")
+                continue
+            reference = (
+                self.reference_files[organism]
+                if self.organism == "Mix" else self.reference_file
+            )
+            # Validate each selected database once, even with many barcodes.
+            if reference not in validated_references:
+                if not is_valid_fasta(reference):
+                    invalid_messages.append(f"Invalid database for {organism}: {reference}")
+                validated_references.add(reference)
 
             # Check if SEQID is empty
             if seqid == "":
@@ -1191,7 +1499,12 @@ class MainWindow(QMainWindow):
                 else:
                     seqid_to_barcodes[seqid] = [barcode]
                     self.sequence_info.append(
-                        {'barcode': barcode, 'SEQID': seqid, 'OLNID': olnid})
+                        {'barcode': barcode, 'SEQID': seqid, 'OLNID': olnid,
+                         'Organism': organism, 'Reference': reference,
+                         'GenomeSize': ORGANISM_DEFAULTS[organism][0]})
+
+        if sorted(entry['barcode'] for entry in self.sequence_info) != sorted(self.selected_barcodes):
+            invalid_messages.append("Each selected barcode must have exactly one sample assignment.")
 
         # Generate messages for non-unique SEQIDs
         for seqid, barcodes in seqid_to_barcodes.items():
@@ -1218,12 +1531,21 @@ class MainWindow(QMainWindow):
         Creates a metadata CSV file with the barcode, SEQID, and OLNID values.
         """
         # Define the header
-        header = ['Barcode', 'SEQID', 'OLNID']
+        header = ['Barcode', 'SEQID', 'OLNID', 'Organism', 'Reference', 'GenomeSize']
 
         # Define the rows
         rows = []
         for entry in self.sequence_info:
-            rows.append([entry['barcode'], entry['SEQID'], entry['OLNID']])
+            rows.append([
+                entry['barcode'], entry['SEQID'], entry['OLNID'],
+                entry['Organism'], entry['Reference'], entry['GenomeSize'],
+            ])
+
+        if self.organism == "Mix" and self.sequence_info:
+            # The scheduler still needs a default reference in input.csv.
+            # Actual mapping uses the reference saved for each barcode.
+            self.reference_file = self.sequence_info[0]['Reference']
+            self.create_input_csv()
 
         # Update the metadata file path
         self.metadata_file = os.path.join(self.working_dir, 'metadata.csv')
@@ -1255,7 +1577,9 @@ class MainWindow(QMainWindow):
         elif self.user_interface.progress_widget.currentIndex() == 0:
             self.user_interface.left_button.setEnabled(False)
             # Enable the right button only if there are at least two images
-            self.user_interface.right_button.setEnabled(len(images) >= 2)
+            self.user_interface.right_button.setEnabled(
+                self.user_interface.progress_widget.count() >= 2
+            )
 
         elif self.user_interface.progress_widget.currentIndex() == \
                 self.user_interface.progress_widget.count() - 1:
@@ -1326,6 +1650,9 @@ class MainWindow(QMainWindow):
         """
         This method is called when the worker thread finishes.
         """
+        # Include the last report written just before the worker finished.
+        self.refresh_reports()
+        self.complete = True
         self.user_interface.run_button.setChecked(False)
         self.timer.stop()
 
@@ -1356,6 +1683,15 @@ class MainWindow(QMainWindow):
 
         # Gets the total number of pages
         total_pages = self.user_interface.progress_widget.count()
+
+        # The live page is reused, so show its iteration rather than "1 / 1".
+        page = self.user_interface.progress_widget.currentWidget()
+        browser = page.findChild(QTextBrowser) if page else None
+        path = browser.property("report_path") if browser else None
+        match = re.search(r'iteration_(\d+)\.html$', path or '')
+        if match:
+            self.user_interface.pageLabel.setText(f"Iteration {match.group(1)}")
+            return
 
         # Updates the page_label to display the current page out of the total
         # number of pages
@@ -1396,16 +1732,11 @@ class MainWindow(QMainWindow):
         Adds HTML to the GUI.
         """
 
-        # Wait for the image file to be fully written
-        while True:
-            try:
-                size1 = os.path.getsize(html_path)
-                time.sleep(1)
-                size2 = os.path.getsize(html_path)
-                if size1 == size2:
-                    break
-            except FileNotFoundError:
-                time.sleep(1)
+        # methods.py publishes complete HTML with an atomic rename.
+        # Capture its version before reading so a later update is detected.
+        stat = os.stat(html_path)
+        with open(html_path, 'r', encoding='utf-8') as handle:
+            html_content = handle.read()
 
         # Create a new QWidget
         new_page = QWidget()
@@ -1416,19 +1747,21 @@ class MainWindow(QMainWindow):
         # Set the new QWidget as the current widget
         self.user_interface.progress_widget.setCurrentWidget(new_page)
 
-        # Update the page label and button states
-        self.update_page_label()
-        self.update_button_states()
-
         # Create a QTextBrowser to display the HTML
         text_browser = QTextBrowser(new_page)
         text_browser.setObjectName(u"textBrowser")
-        text_browser.setAlignment(Qt.AlignCenter)
 
+        # match the font and color of the QTextBrowser to the main window
+        text_browser.setFont(self.font())
+        text_browser.setStyleSheet(
+            "QTextBrowser { background-color: #2c313c; "
+            "color: #e6e6e6; border: 0; }"
+        )
         # Load the HTML file into the QTextBrowser
-        with open(html_path, 'r') as f:
-            html_content = f.read()
         text_browser.setHtml(html_content)
+        text_browser.setProperty("report_path", os.path.abspath(html_path))
+        text_browser.setProperty("report_signature", f"{stat.st_mtime_ns}:{stat.st_size}")
+        text_browser.setProperty("report_samples", re.findall(r'<tr data-sample="([^"]*)"', html_content))
 
         # Set the size policy of the QTextBrowser to allow it to expand freely
         text_browser.setSizePolicy(
@@ -1446,6 +1779,56 @@ class MainWindow(QMainWindow):
 
         # Add the QTextBrowser to the QVBoxLayout
         vertical_layout.addWidget(text_browser)
+        self.update_page_label()
+        self.update_button_states()
+
+    def refresh_reports(self):
+        """Update one live page with the latest iteration's organism tables."""
+        images = self.get_images(path=self.image_path) or []
+        if not images:
+            return
+        path = images[-1]
+        # Removed pages can remain QObject children after starting a new run.
+        # Only reuse the browser on the visible stacked page.
+        page = self.user_interface.progress_widget.currentWidget()
+        browser = page.findChild(QTextBrowser) if page else None
+        if browser is not None and not browser.property("report_path"):
+            browser = None
+        try:
+            if browser is None:
+                self.add_html_to_gui(path)
+                return
+            stat = os.stat(path)
+            signature = f"{stat.st_mtime_ns}:{stat.st_size}"
+            pending_signature = f"{os.path.abspath(path)}:{signature}"
+            # An incomplete snapshot only needs another read after it changes.
+            if browser.property("report_pending_signature") == pending_signature:
+                return
+            if (os.path.abspath(path) != browser.property("report_path")
+                    or signature != browser.property("report_signature")):
+                # Reuse the same browser and keep the reader's scroll position.
+                vertical = browser.verticalScrollBar().value()
+                horizontal = browser.horizontalScrollBar().value()
+                with open(path, 'r', encoding='utf-8') as handle:
+                    html_content = handle.read()
+                sample_ids = re.findall(r'<tr data-sample="([^"]*)"', html_content)
+                # New CSVs can arrive at different times. Keep the current
+                # view until the next report includes all samples already shown.
+                if not set(browser.property("report_samples") or []).issubset(sample_ids):
+                    browser.setProperty("report_pending_signature", pending_signature)
+                    return
+                browser.setHtml(html_content)
+                browser.setProperty("report_path", os.path.abspath(path))
+                browser.setProperty("report_signature", signature)
+                browser.setProperty("report_samples", sample_ids)
+                browser.setProperty("report_pending_signature", None)
+                browser.verticalScrollBar().setValue(vertical)
+                browser.horizontalScrollBar().setValue(horizontal)
+                self.update_page_label()
+                self.update_button_states()
+        except OSError:
+            # Retry a file that disappears during a refresh on the next pass.
+            return
 
     def run_clicker(self):
         """
@@ -1553,28 +1936,14 @@ class MainWindow(QMainWindow):
             # Reset the page label
             self.user_interface.pageLabel.setText("0 / 0")
 
-            # Initialise the number of images added to the GUI
-            number_of_images = 0
-
             # While loop to constantly look for new images to add into the GUI.
             # Always adds the last image to the GUI
             while not self.complete:
                 # Process events to keep the GUI responsive
                 QCoreApplication.processEvents()
 
-                # Gets all the images in the current directory
-                images = self.get_images(path=self.image_path)
-
-                # Updates the state of the left and right buttons based on the
-                # current page index
-                # self.update_button_states()
-
-                # If there are new images, add them to the GUI
-                if len(images) > number_of_images:
-                    for image_path in images[number_of_images:]:
-                        self.add_html_to_gui(image_path)
-                # Updates the number of images added
-                number_of_images = len(images)
+                # Mix tables may grow as another organism's barcodes arrive.
+                self.refresh_reports()
 
                 # If the cancel button is checked, stop the run
                 if self.user_interface.cancel_button.isChecked():
@@ -1676,15 +2045,8 @@ class MainWindow(QMainWindow):
             # Update the number of pages
             self.update_button_states()
 
-            # Get the list of images after the dialog box is closed
-            images = self.get_images(path=self.image_path)
-
-            # If there are new images, add them to the GUI
-            if len(images) > self.user_interface.progress_widget.count():
-                for image_path in images[
-                                  self.user_interface.progress_widget
-                                  .count():]:
-                    self.add_html_to_gui(image_path)
+            # Refresh the same live page with any final results.
+            self.refresh_reports()
 
         # Check if the "Cancel" button was clicked
         elif response == QMessageBox.Cancel:
@@ -1726,8 +2088,8 @@ class MainWindow(QMainWindow):
                 "A run is in progress. Are you sure you want to "
                 "close the application?"
             )
-            message.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
-
+            #message.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+            message.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
             # Move the message box to the desired position
             self.move_message(message=message)
 
@@ -1751,9 +2113,24 @@ class MainWindow(QMainWindow):
             # If the user clicked 'Cancel', ignore the close event
             else:
                 event.ignore()
-        # If no run is in progress, accept the close event
+        # added by Amin
+        # show a message box if the user clicked on close botton if the run is not active
         else:
-            event.accept()
+            response = CustomMessageBox.question(
+                self,
+                "Close PoreSippR",
+                "Are you sure you want to close PoreSippR?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+
+            if response == QMessageBox.Yes:
+                cleanup_scheduler_processes(self.pid_store)
+                os._exit(0)
+                event.accept()
+            else:
+                event.ignore()
+
 
     def move_message(self, message):
         """
