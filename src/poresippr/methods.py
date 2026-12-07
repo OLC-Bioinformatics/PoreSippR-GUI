@@ -36,6 +36,14 @@ from version import __version__
 
 
 # The GUI assigns these sizes automatically and users only choose the organism.
+# When the Listeria/Salmonella databases are ready, put the finished FASTAs in
+# references/. Keep these filenames, or update the matching filename below.
+# The number is the estimated organism genome size, not the FASTA file size.
+# Check the Reference saved for each barcode when configuring the next run.
+# Use a fresh analysis output folder after changing the database or report
+# rules; old CSVs and processed-file records do not get rebuilt by these edits.
+# The other places to update are build_target_evidence(), create_data_dict()
+# and visualize_data() below. Adding a FASTA record alone adds no report column.
 ORGANISM_DEFAULTS = {
     "E. coli": (5_000_000, "EColi_DB.fasta"),
     "Listeria monocytogenes": (3_000_000, "Listeria_DB.fasta"),
@@ -333,6 +341,34 @@ def parse_csv_file(csv_file):
 
 def build_target_evidence(df, organism, reference_ids):
     """Keep one reference's measurements together for each target."""
+    # Notes for adding genes when the Listeria/Salmonella DBs are complete:
+    # The mapper uses the full selected FASTA. These rules only choose which
+    # targets are shown in the report, so this is not a list of everything mapped.
+    # 1. Look at the IDs in the finished database, for example, from the repo root:
+    #      rg '^>' references/Listeria_DB.fasta
+    #      rg -i '^>inlA_' references/Listeria_DB.fasta
+    #      rg -i '^>invA_' references/Salmonella_DB.fasta
+    #    Change the filename/gene for Salmonella or another marker. The ID is the
+    #    text after '>' up to the first whitespace; the rest is a description.
+    #    Searching names does not search DNA. If no name matches, check the source
+    #    annotation before assuming the gene is missing or renaming a record.
+    # 2. Add the agreed reference sequences with unique FASTA IDs if they are
+    #    missing. Pick the virulence/QC panel with the lab, not from a name match.
+    # 3. Add a rule under the correct organism. For example, IF the new Listeria
+    #    DB contains IDs like >inlA_1, the rule would be:
+    #      ('inlA', r'^inlA_', None),
+    #    The tuple is (report group, ID search pattern, optional candidate pattern).
+    #    The display name can differ from the ID: 'hly' currently matches lmo0202_.
+    #    '^' means the start of the ID, and matching ignores upper/lower case.
+    #    None keeps the group name; a candidate pattern needs a capture group
+    #    for allele/type labels (see the existing Salmonella rules).
+    # 4. Add the SAME group name, e.g. 'inlA', to that organism's columns in
+    #    visualize_data(). A rule alone will not add a column to the summary.
+    # GDCS-only markers are counted in create_data_dict(); they do not need a
+    # separate rule or column each unless individual results are also wanted.
+    # Keep the ranking below: reads, breadth and depth must describe the same
+    # reference hit. An added gene column shows the selected hit's read count;
+    # it does not add counts from all alleles or make a validated presence call.
     rules = {
         'E. coli': [
             # Group reference alleles by antigen label so typing can be
@@ -464,6 +500,23 @@ def create_data_dict(df, csv_file, metadata_dict, organism="E. coli",
         errors='coerce'
     )
 
+    # To add GDCS for Listeria/Salmonella later, start in this branch:
+    # At the moment it returns without a GDCS value, so their tables show '-'.
+    # Adding QC sequences or a GDCS column alone will not calculate a result.
+    # 1. Get the agreed QC marker list and read cutoff for each organism. Give
+    #    these markers an explicit list of FASTA IDs or a clear QC-only prefix.
+    #    If there are several alleles per marker, agree how to group them first
+    #    so they do not accidentally count as several separate QC genes.
+    # 2. Select the expected QC IDs from reference_ids (the whole selected DB),
+    #    including targets with no reads. Check the agreed panel is represented.
+    # 3. Select observed QC IDs from df using the agreed read cutoff, then count
+    #    only IDs also in the expected set. Store 'observed/expected' in
+    #    result['GDCS'] BEFORE the return below. Leave '-' if no QC panel exists.
+    # 4. Keep virulence and antigen targets out of this count unless the agreed
+    #    QC panel includes them. The E. coli exclusions below are specific to its
+    #    DB; applying them to another DB could count almost every entry as GDCS.
+    # The E. coli two-read rule, uidA inclusion and grey-cell thresholds should
+    # only be reused for another organism if the lab has agreed those rules.
     # other organisms use their own targets instead of the E. coli rules.
     if organism != "E. coli":
         if organism not in ("Listeria monocytogenes", "Salmonella enterica"):
@@ -559,6 +612,18 @@ def visualize_data(all_data_df, output_path, organism="E. coli"):
     """
     if organism not in (*ORGANISM_DEFAULTS, 'Mix'):
         raise ValueError(f'No report rules are configured for {organism}.')
+    # Add new gene columns to the right organism here, in the display order.
+    # The name must exactly match its Group in build_target_evidence(), e.g.
+    # 'inlA' in both places. Ordinary gene columns then use the selected hit's
+    # read count automatically. GDCS is already listed; calculate it in
+    # create_data_dict() rather than adding a second column here.
+    # For a new antigen/type column, also add its group and extraction pattern
+    # to typing below. Listeria Serogroup is still 'Not assessed'; changing it
+    # needs an agreed typing rule and a value for 'Molecular serogroup', not just
+    # more FASTA records. Check the read cutoff here and in build_target_evidence()
+    # together if the lab changes the reporting rule (currently E. coli 2, others 1).
+    # These tables feed the GUI and PDF. report_template.html inserts table_html,
+    # so it does not need a separate list of gene headings.
     columns = {
         'E. coli': ['SEQID', 'OLN ID', 'O-Type', 'H-Type', 'stx1', 'stx2',
                     'eae', 'ehxA', 'aggR', 'aaiC', 'uidA', 'GDCS', 'Coverage'],
@@ -667,6 +732,8 @@ def visualize_data(all_data_df, output_path, organism="E. coli"):
                 background, foreground = ('white', 'black') if missing else ('blue', 'white')
                 # These grey-cell thresholds belong to the original E. coli
                 # report. No equivalent QC thresholds are assumed for others.
+                # If new organism QC limits are agreed, add their colour rules
+                # here separately instead of copying 320 or 7.5 automatically.
                 if group == 'E. coli' and not missing:
                     if (column == 'GDCS' and int(label.split('/')[0]) < 320
                             or column == 'Coverage' and float(value) < 7.5):
@@ -685,6 +752,12 @@ def visualize_data(all_data_df, output_path, organism="E. coli"):
     with open(temporary, 'w', encoding='utf-8') as handle:
         handle.write(css + '<br>'.join(tables.values()))
     os.replace(temporary, output_path)
+    # After changing the DB/rules, extend profiles and the reporting cases in
+    # tests/test_mixed_reporting.py. Cover a hit, zero reads, a target absent
+    # from the DB, competing alleles, the GDCS denominator and a mixed run.
+    # From the repo root, run:
+    # QT_QPA_PLATFORM=offscreen .env/bin/python -m pytest -q tests/test_mixed_reporting.py
+    # Then check a new analysis in the GUI and its PDFs with known samples.
     return {group: css + table for group, table in tables.items()}
 
 
