@@ -25,7 +25,9 @@ run:
 
 # Show the available analysis folders.
 list-runs:
-	@ls -d runs/MIN-*/analysis_*
+	@for analysis in runs/MIN-*/analysis_*; do \
+		if [ -d "$$analysis" ]; then printf '%s\n' "$${analysis#runs/}"; fi; \
+	done
 
 # Delete the analysis supplied on the command line.
 clean-analysis:
