@@ -29,8 +29,18 @@ list-runs:
 
 # Delete the analysis supplied on the command line.
 clean-analysis:
-	@test -n "$(ANALYSIS)" || { echo "Specify ANALYSIS=MIN-YYYYMMDD/analysis_YYYYMMDD_HHMMSS"; exit 1; }
-	rm -rf -- "runs/$(ANALYSIS)"
+	@target="$$(realpath -e -- "runs/$(ANALYSIS)")" && \
+	root="$$(realpath -e -- runs)" && \
+	relative="$${target#"$$root"/}" && \
+	case "$$relative" in \
+		MIN-*/analysis_*) ;; \
+		*) echo "Specify ANALYSIS=MIN-YYYYMMDD/analysis_YYYYMMDD_HHMMSS"; exit 1 ;; \
+	esac && \
+	case "$$relative" in \
+		*/*/*) echo "Specify one analysis directory, not a nested path."; exit 1 ;; \
+	esac && \
+	[ -d "$$target" ] && \
+	rm -rf -- "$$target"
 
 # Delete all analysis folders, keeping runs/README.md.
 clean-runs:
